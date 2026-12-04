@@ -30,7 +30,9 @@ pub(super) fn code(field: Field) -> &'static str {
     match field {
         Field::Goldilocks => "rs",
         Field::M127 => "qa",
-        Field::P64 | Field::Binary64 => unreachable!("HyperFold config already validated"),
+        Field::P64 | Field::Binary64 | Field::Binary128 => {
+            unreachable!("HyperFold config already validated")
+        }
     }
 }
 
@@ -46,7 +48,7 @@ pub(super) fn config(args: &Args) -> Result<(HyperFoldConfig, Option<NativeHfc>)
     let (field, code) = match args.field {
         Field::Goldilocks => (BaseFieldKind::Goldilocks, BaseCodeKind::Rs),
         Field::M127 => (BaseFieldKind::M127, BaseCodeKind::Qa),
-        Field::P64 | Field::Binary64 => {
+        Field::P64 | Field::Binary64 | Field::Binary128 => {
             return Err("no matched HyperFold profile for this field".into());
         }
     };
@@ -119,7 +121,7 @@ fn run_pcs<F: SampleBase + PrimeField, E: ExtensionField<F>>(
     receipt: Option<&NativeHfc>,
     sample_base: impl Fn(&mut blake3::OutputReader) -> F,
 ) -> Result<()> {
-    let seed = args.seed.as_ref().unwrap();
+    let seed = &args.seed_bytes().unwrap();
     let mut receipts = args
         .fixture_receipts
         .as_ref()
@@ -135,7 +137,7 @@ fn run_pcs<F: SampleBase + PrimeField, E: ExtensionField<F>>(
         let (message, point) = trial_fixture(
             seed,
             config.mu,
-            trial,
+            trial as u64,
             &sample_base,
             |tape| E::from_basis_coefficients_fn(|_| sample_base(tape)),
             receipts.as_mut(),
@@ -176,7 +178,7 @@ fn run_pcs<F: SampleBase + PrimeField, E: ExtensionField<F>>(
         std::hint::black_box(&data);
         emit(
             args,
-            trial,
+            trial as u64,
             Metrics {
                 process_setup: (trial == 0).then_some(setup),
                 table_bytes: None,

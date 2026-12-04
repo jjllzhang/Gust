@@ -58,6 +58,9 @@ macro_rules! rate_ledger {
 
 const PROGRESSIVE: [usize; 5] = [1, 16, 64, 256, 1024];
 
+pub const ADD_RS128_STATUS: &str = "certified";
+pub const ADD_RS128_SECURITY_BITS: u64 = 100;
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Code {
@@ -66,6 +69,7 @@ pub enum Code {
     M127HfcQa,
     M127BaseFold,
     AddRs,
+    AddRs128,
 }
 
 impl Code {
@@ -75,7 +79,7 @@ impl Code {
             Self::GoldHfcRs => "HFC-RS",
             Self::M127HfcQa => "P8-QA",
             Self::M127BaseFold => "BaseFold",
-            Self::AddRs => "Add-RS",
+            Self::AddRs | Self::AddRs128 => "Add-RS",
         }
     }
 
@@ -84,7 +88,9 @@ impl Code {
             Self::GoldRs | Self::GoldHfcRs | Self::M127HfcQa => {
                 "RBR-100 (ideal interactive, per challenge)"
             }
-            Self::M127BaseFold | Self::AddRs => "100-bit ideal interactive two-opening incl. setup",
+            Self::M127BaseFold | Self::AddRs | Self::AddRs128 => {
+                "100-bit ideal interactive two-opening incl. setup"
+            }
         }
     }
 
@@ -95,6 +101,7 @@ impl Code {
             Self::M127HfcQa => rate_ledger!("P8-QA", rate),
             Self::M127BaseFold => rate_ledger!("BaseFold", rate),
             Self::AddRs => rate_ledger!("Add-RS", rate),
+            Self::AddRs128 => rate_ledger!("Add-RS-BF128", rate),
         }
     }
 
@@ -103,6 +110,7 @@ impl Code {
             Self::GoldRs | Self::GoldHfcRs => "goldilocks",
             Self::M127HfcQa | Self::M127BaseFold => "M127",
             Self::AddRs => "binary64",
+            Self::AddRs128 => "binary128",
         }
     }
 
@@ -141,12 +149,13 @@ impl Code {
                     Rate::Fixed => 1,
                     Rate::Inflated => PROGRESSIVE[j.min(PROGRESSIVE.len() - 1)],
                 };
-                let symbol_bytes =
-                    if j == 0 && !matches!(self, Self::M127HfcQa | Self::M127BaseFold) {
-                        8
-                    } else {
-                        16
-                    };
+                let symbol_bytes = if j == 0
+                    && !matches!(self, Self::M127HfcQa | Self::M127BaseFold | Self::AddRs128)
+                {
+                    8
+                } else {
+                    16
+                };
                 let height = n * sigma;
                 let rows = 1 << bits;
                 StageGeometry {

@@ -10,12 +10,16 @@ use std::{
 
 use clap::{Parser, ValueEnum};
 use gust::{
+    benchmark_fixture::{fixture, parse_case_seed},
     fields::{
         BinaryField64, BinaryField128, Fp64, Fp64Quad, GoldExt2, Goldilocks, Mersenne127, Sample,
     },
-    gust::{Commitment, OpenTimings, Pcs, Proof, SetupIds, Variant, VerifyMode},
+    gust::{
+        Binary128AddRs, Commitment, OpenTimings, Pcs, Proof, SetupIds, Variant, Verification,
+        VerifyMode,
+    },
     params::{Ledger, Profile, Rate, TERMINAL_K},
-    profiles::Code as ProfileCode,
+    profiles::{self, Code as ProfileCode},
     whir::{self, WhirBench, median_verify},
 };
 use p3_field::{BasedVectorSpace, ExtensionField, Field as P3Field};
@@ -51,6 +55,7 @@ enum Field {
     P64,
     M127,
     Binary64,
+    Binary128,
 }
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Strategy {
@@ -109,9 +114,25 @@ struct Args {
     run: bool,
     /// Public setup and fixture seed for this field and size.
     #[arg(long, value_parser = seed)]
-    seed: Option<[u8; 32]>,
+    seed: Option<SeedArg>,
     #[arg(long, requires = "run", hide = true)]
     fixture_receipts: Option<PathBuf>,
+    /// BF128-only: mark a timing row as a developer smoke, not a formal sample.
+    #[arg(long, requires = "run")]
+    developer_smoke: bool,
+    /// BF128-only fixture trial index (each process emits one row).
+    #[arg(long, requires = "run")]
+    trial_index: Option<u64>,
+    /// BF128-only: instrument the phases inside Open (off by default).
+    #[arg(long, requires = "run")]
+    profile_open: bool,
+    /// BF128-only: write paired 1-worker / --threads Verify samples to a new JSONL file.
+    /// Each sample is timed inside its pool, excluding install, decoding and warmup.
+    #[arg(long, requires = "run")]
+    paired_verify_json: Option<PathBuf>,
+    /// Run the configured pool first on odd fixture trials (default: 1 worker first).
+    #[arg(long, requires = "paired_verify_json")]
+    swap_verify_order: bool,
     /// Use the historical ledger and native protocol variants.
     #[arg(long)]
     legacy: bool,
@@ -124,12 +145,13 @@ impl Field {
             Self::P64 => "p64",
             Self::M127 => "M127",
             Self::Binary64 => "binary64",
+            Self::Binary128 => "binary128",
         }
     }
     fn code(self) -> &'static str {
         match self {
             Self::Goldilocks => "rs",
-            Self::Binary64 => "add-rs",
+            Self::Binary64 | Self::Binary128 => "add-rs",
             _ => "p8qa",
         }
     }
@@ -145,9 +167,18 @@ impl Args {
             (Backend::GustHfcRs, Field::Goldilocks) => Some(ProfileCode::GoldHfcRs),
             (Backend::Gust, Field::M127) => Some(ProfileCode::M127HfcQa),
             (Backend::Gust, Field::Binary64) => Some(ProfileCode::AddRs),
+            (Backend::Gust, Field::Binary128) => Some(ProfileCode::AddRs128),
             (Backend::GustBasefold, Field::M127) => Some(ProfileCode::M127BaseFold),
             _ => None,
         }
+    }
+
+    fn seed_bytes(&self) -> Option<[u8; 32]> {
+        self.seed.map(|s| s.bytes)
+    }
+
+    fn binary128(&self) -> bool {
+        matches!(self.field, Field::Binary128)
     }
 
     fn rate(&self) -> Rate {
@@ -170,28 +201,25 @@ impl Args {
     }
 }
 
-fn seed(hex: &str) -> Result<[u8; 32], String> {
-    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("seed must be exactly 64 hex digits".into());
-    }
-    Ok(std::array::from_fn(|i| {
-        u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()
-    }))
+#[derive(Clone, Copy)]
+struct SeedArg {
+    bytes: [u8; 32],
+    lowercase: bool,
 }
 
-fn fixture(seed: &[u8; 32], tag: &[u8], trial: usize) -> blake3::Hasher {
-    let mut h = blake3::Hasher::new_keyed(seed);
-    h.update(b"gust/campaign/fixture/v1");
-    h.update(&(tag.len() as u64).to_le_bytes());
-    h.update(tag);
-    h.update(&(trial as u64).to_le_bytes());
-    h
+fn seed(hex: &str) -> Result<SeedArg, String> {
+    // Legacy CLI rows also accepted uppercase seeds; BF128 checks lowercase.
+    let lower = hex.to_ascii_lowercase();
+    Ok(SeedArg {
+        bytes: parse_case_seed(&lower)?,
+        lowercase: hex == lower,
+    })
 }
 
 fn trial_fixture<F: P3Field, E: BasedVectorSpace<F>, M>(
     seed: &[u8; 32],
     mu: usize,
-    trial: usize,
+    trial: u64,
     sample_base: impl Fn(&mut blake3::OutputReader) -> M,
     sample_extension: impl Fn(&mut blake3::OutputReader) -> E,
     receipts: Option<&mut File>,
@@ -226,6 +254,7 @@ fn trial_fixture<F: P3Field, E: BasedVectorSpace<F>, M>(
 }
 
 const HEADER: &str = "backend,field,code,mu,rate,variant,verify_mode,trial,warmup,workers,security_bits,pow_requested,pow_effective,pow_schedule,setup_lifecycle,pp_setup_ms,pp_bytes,commit_ms,open_ms,prove_ms,verify_ms,proof_bytes,peak_rss_mib,queries_total,verify_hashes,beep_ms,fold_ms,decompose_ms,parity_ms,merkle_ms,ood_ms,weights_ms,open_rows_ms,setup_id,native_chain_id,top_commitment,public_commitment,proof_blake3,commitment_bytes,query_unit,tree_query_visits,distinct_tree_rows,source_sha";
+const BF128_COLUMNS: &str = "challenge_field,code_coefficient_field,parity_coefficient_field,first_leaf_symbol_bytes,terminal_elements,terminal_bytes,certification,timing_status,security_scope,opening_repetitions,verify_repetitions,message_id,point_stream_id";
 const SOURCE_SHA: &str = match option_env!("GUST_SOURCE_SHA") {
     Some(sha) => sha,
     None => "unbound-local-build",
@@ -285,7 +314,7 @@ fn pipe_list(xs: Vec<usize>) -> String {
         .join("|")
 }
 
-fn emit(args: &Args, trial: usize, m: Metrics) {
+fn emit(args: &Args, trial: u64, m: Metrics) {
     let backend = match args.backend {
         Backend::Gust => "gust",
         Backend::GustHfcRs => "gust-hfc-rs",
@@ -331,9 +360,18 @@ fn emit(args: &Args, trial: usize, m: Metrics) {
         variant.into(),
         mode.into(),
         trial.to_string(),
-        usize::from(trial < args.warmup).to_string(),
+        usize::from(if args.binary128() {
+            trial == 0
+        } else {
+            trial < args.warmup as u64
+        })
+        .to_string(),
         rayon::current_num_threads().to_string(),
-        whir::SECURITY_BITS.to_string(),
+        if args.binary128() {
+            profiles::ADD_RS128_SECURITY_BITS.to_string()
+        } else {
+            whir::SECURITY_BITS.to_string()
+        },
         args.pow.to_string(),
         m.pow_effective.to_string(),
         m.pow_schedule,
@@ -378,15 +416,49 @@ fn emit(args: &Args, trial: usize, m: Metrics) {
         pipe_list(m.distinct_tree_rows),
         SOURCE_SHA.into(),
     ]);
+    if args.binary128() {
+        let seed = args.seed_bytes().unwrap();
+        row.extend([
+            "binary128".into(),
+            "binary64".into(),
+            "binary128".into(),
+            "16".into(),
+            TERMINAL_K.to_string(),
+            (TERMINAL_K * 16).to_string(),
+            profiles::ADD_RS128_STATUS.into(),
+            if args.developer_smoke {
+                "developer-only"
+            } else {
+                "campaign"
+            }
+            .into(),
+            ProfileCode::AddRs128.security().into(),
+            "1".into(),
+            args.reps.to_string(),
+            fixture(&seed, b"message", trial)
+                .finalize()
+                .to_hex()
+                .to_string(),
+            fixture(&seed, b"point", trial)
+                .finalize()
+                .to_hex()
+                .to_string(),
+        ]);
+    }
     println!("{}", row.join(","));
     io::stdout().flush().unwrap();
 }
 
-fn run_gust<F: Sample, E: Sample + ExtensionField<F>>(
+fn run_gust<F, E, C>(
     args: &Args,
-    setup: impl Fn(usize, &[u8; 32], Rate) -> Pcs<F, E>,
-) -> io::Result<()> {
-    let seed = args.seed.as_ref().unwrap();
+    setup: impl Fn(usize, &[u8; 32], Rate) -> Pcs<F, E, C>,
+) -> io::Result<()>
+where
+    C: Sample,
+    F: Sample + ExtensionField<C>,
+    E: Sample + ExtensionField<F> + ExtensionField<C>,
+{
+    let seed = &args.seed_bytes().unwrap();
     let receipts = args
         .fixture_receipts
         .as_ref()
@@ -397,22 +469,165 @@ fn run_gust<F: Sample, E: Sample + ExtensionField<F>>(
     run_prepared_gust(args, pcs, start.elapsed(), receipts, E::sample)
 }
 
-fn run_prepared_gust<F, E, P>(
+/// Time two groups of sequential calls on the same already-decoded objects. The
+/// prover's global pool is idle; these two dedicated verifier pools are reused.
+fn paired_verify<E: Sample>(
     args: &Args,
-    pcs: Pcs<F, E>,
+    trial: u64,
+    expected_visits: &[usize],
+    verify: impl Fn(&mut [usize]) -> Option<Verification<E>> + Sync,
+) -> io::Result<(Duration, usize, serde_json::Value)> {
+    let make_pool = |workers| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(io::Error::other)
+    };
+    let serial = make_pool(1)?;
+    let configured = make_pool(args.threads)?;
+    let order = if args.swap_verify_order && trial % 2 != 0 {
+        [&configured, &serial]
+    } else {
+        [&serial, &configured]
+    };
+    let queries = expected_visits.iter().sum::<usize>();
+    let mut reference: Option<Verification<E>> = None;
+    let mut check = |got: Verification<E>, visits: &[usize]| {
+        assert_eq!(visits, expected_visits);
+        assert_eq!(got.queries, queries);
+        if let Some(want) = &reference {
+            assert_eq!(got.transcript, want.transcript);
+            assert_eq!(got.hashes, want.hashes);
+            assert_eq!(got.terminal_weights, want.terminal_weights);
+        } else {
+            reference = Some(got);
+        }
+    };
+    let mut visits = vec![0; expected_visits.len()];
+    let mut records = Vec::with_capacity(2);
+    let mut configured_median = Duration::ZERO;
+    for pool in order {
+        let workers = pool.current_num_threads();
+        pool.broadcast(|_| ());
+        let mut times = Vec::with_capacity(args.reps.get());
+        // Enter each pool once. Its outer dispatch is never timed, but any
+        // scheduling performed inside Verify is part of each measurement.
+        pool.install(|| {
+            visits.fill(0);
+            check(verify(&mut visits).expect("warmup Verify"), &visits);
+            for _ in 0..args.reps.get() {
+                visits.fill(0);
+                let start = Instant::now();
+                let result = verify(&mut visits);
+                let elapsed = start.elapsed();
+                check(result.expect("completed paired Verify"), &visits);
+                times.push(elapsed);
+            }
+        });
+        let samples_ns: Vec<_> = times.iter().map(|d| d.as_nanos() as u64).collect();
+        let median = median_verify(&mut times);
+        if workers == args.threads {
+            configured_median = median;
+        }
+        records.push(json!({
+            "workers": workers, "samples_ns": samples_ns, "median_ns": median.as_nanos() as u64,
+        }));
+    }
+    let reference = reference.expect("paired Verify warmups produced results");
+    Ok((
+        configured_median,
+        reference.hashes,
+        json!({
+            "timing_boundary": "inside_pool_install_decoded_verify",
+            "runs": records, "transcript": hex(&reference.transcript),
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod paired_verify_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn paired_verify_warms_pools_and_runs_in_trial_order() {
+        let args = Args::try_parse_from([
+            "benchmark",
+            "--field",
+            "binary128",
+            "--mu",
+            "24",
+            "--run",
+            "--seed",
+            &"00".repeat(32),
+            "--threads",
+            "2",
+            "--reps",
+            "3",
+            "--paired-verify-json",
+            "unused.jsonl",
+            "--swap-verify-order",
+        ])
+        .unwrap();
+        let actual = Mutex::new(Vec::new());
+        let (median, hashes, record) = paired_verify::<BinaryField128>(&args, 1, &[7], |visits| {
+            actual.lock().unwrap().push(rayon::current_num_threads());
+            visits[0] = 7;
+            Some(Verification {
+                transcript: [42; 32],
+                terminal_weights: Vec::new(),
+                hashes: 11,
+                queries: 7,
+            })
+        })
+        .unwrap();
+        // Each pool warms immediately before its three sequential timed calls.
+        assert_eq!(actual.into_inner().unwrap(), [2, 2, 2, 2, 1, 1, 1, 1]);
+        assert_eq!(
+            record["timing_boundary"],
+            "inside_pool_install_decoded_verify"
+        );
+        assert_eq!(hashes, 11);
+        assert_eq!(record["runs"][0]["median_ns"], median.as_nanos() as u64);
+        for run in record["runs"].as_array().unwrap() {
+            assert_eq!(run["samples_ns"].as_array().unwrap().len(), 3);
+        }
+    }
+}
+
+fn run_prepared_gust<F, E, C, P>(
+    args: &Args,
+    pcs: Pcs<F, E, C>,
     setup: Duration,
     mut receipts: Option<File>,
     sample_point: impl Fn(&mut blake3::OutputReader) -> P,
 ) -> io::Result<()>
 where
-    F: Sample,
-    E: Sample + ExtensionField<F>,
+    C: Sample,
+    F: Sample + ExtensionField<C>,
+    E: Sample + ExtensionField<F> + ExtensionField<C>,
     P: BasedVectorSpace<F> + Into<E>,
 {
-    let seed = args.seed.as_ref().unwrap();
+    let seed = &args.seed_bytes().unwrap();
     let table_bytes = pcs.table_bytes();
-    // Reuse the same PCS and its lazy DFT caches after the warmup.
-    for trial in 0..args.warmup + args.trials {
+    let binary128 = args.binary128();
+    let profile_open = !binary128 || args.profile_open;
+    let mut paired_output = args
+        .paired_verify_json
+        .as_ref()
+        .map(File::create_new)
+        .transpose()?;
+    if binary128 {
+        assert_eq!((F::NUM_BYTES, E::NUM_BYTES), (16, 16));
+    }
+    // Legacy rows reuse setup/caches. BF128 has a fresh process per trial.
+    let trials = if binary128 {
+        let trial = args.trial_index.unwrap_or(0);
+        trial..=trial
+    } else {
+        0..=(args.warmup + args.trials - 1) as u64
+    };
+    for trial in trials {
         let (msg, point) = trial_fixture(
             seed,
             args.mu,
@@ -428,57 +643,135 @@ where
         let commit = start.elapsed();
         let mut parts = OpenTimings::default();
         let start = Instant::now();
-        let (proof, transcript) =
-            pcs.open_profiled(&data, &point, claim, args.variant(), &mut parts);
+        let (proof, transcript) = if profile_open {
+            pcs.open_profiled(&data, &point, claim, args.variant(), &mut parts)
+        } else {
+            pcs.open(&data, &point, claim, args.variant())
+        };
         let open = start.elapsed();
         let wire = proof.to_bytes();
         let commitment_wire = commitment.to_bytes();
-        let decoded = Proof::from_bytes(&wire).unwrap();
+        let decoded = Proof::<F, E>::from_bytes(&wire).unwrap();
         let commitment =
             Commitment::from_bytes(&commitment_wire, pcs.profile().commit_points).unwrap();
         assert_eq!(commitment_wire, commitment.to_bytes());
         assert_eq!(wire, decoded.to_bytes());
         assert_eq!(decoded.terminal_message().len(), TERMINAL_K);
+        if binary128 {
+            let terminal_payload = decoded
+                .terminal_message()
+                .iter()
+                .flat_map(|x| x.into_bytes());
+            assert!(
+                terminal_payload.eq(wire[wire.len() - TERMINAL_K * E::NUM_BYTES..]
+                    .iter()
+                    .copied())
+            );
+            assert_eq!(commitment_wire.len(), 48);
+        }
         let mut wire_hash = blake3::Hasher::new();
         wire_hash.update(&commitment_wire);
         wire_hash.update(&wire);
-        let mut times = vec![Duration::ZERO; args.reps.get()];
-        let mut hashes = None;
-        let queries = pcs.profile().stages.iter().map(|s| s.queries).sum();
-        for t in &mut times {
-            let start = Instant::now();
-            let result = pcs
-                .verify(&commitment, &point, claim, &decoded, args.mode())
+        let expected_visits: Vec<_> = pcs.profile().stages.iter().map(|s| s.queries).collect();
+        let queries = expected_visits.iter().sum();
+        let mut tree_visits = if binary128 {
+            vec![0; expected_visits.len()]
+        } else {
+            Vec::new()
+        };
+        let (verify_time, hashes) = if let Some(file) = paired_output.as_mut() {
+            let (time, hashes, mut record) =
+                paired_verify(args, trial, &expected_visits, |visits| {
+                    pcs.verify_with_query_visits(
+                        &commitment,
+                        &point,
+                        claim,
+                        &decoded,
+                        args.mode(),
+                        visits,
+                    )
+                })?;
+            assert_eq!(record["transcript"], hex(&transcript));
+            tree_visits.copy_from_slice(&expected_visits);
+            record["fixture"] = json!({
+                "message_id": fixture(seed, b"message", trial).finalize().to_hex().as_str(),
+                "point_stream_id": fixture(seed, b"point", trial).finalize().to_hex().as_str(),
+            });
+            record["receipt"] = json!({
+                "source_sha": SOURCE_SHA, "field": args.field.label(), "mu": args.mu, "trial": trial,
+                "rate": if args.rate == RateArg::Fixed { "fixed" } else { "inflated" },
+                "verify_mode": "dedup", "setup_id": hex(&pcs.setup_id()),
+                "proof_blake3": wire_hash.finalize().to_hex().as_str(),
+                "public_commitment": hex(&commitment_wire),
+                "commitment_bytes": commitment_wire.len(), "proof_bytes": wire.len(),
+                "queries_total": queries, "tree_query_visits": tree_visits,
+                "distinct_tree_rows": decoded.opened_rows(), "verify_hashes": hashes,
+                "verify_repetitions": args.reps.get(), "pow_effective": 0, "pow_schedule": "0",
+                "pow_requested": args.pow, "security_bits": profiles::ADD_RS128_SECURITY_BITS,
+                "security_scope": ProfileCode::AddRs128.security(),
+                "certification": profiles::ADD_RS128_STATUS,
+                "timing_status": if args.developer_smoke { "developer-only" } else { "campaign" },
+            });
+            record["schema"] = json!("gust-bf128-paired-verify-v1");
+            writeln!(file, "{record}")?;
+            (time, Some(hashes))
+        } else {
+            let mut times = vec![Duration::ZERO; args.reps.get()];
+            let mut hashes = None;
+            for t in &mut times {
+                let start = Instant::now();
+                let result = if binary128 {
+                    pcs.verify_with_query_visits(
+                        &commitment,
+                        &point,
+                        claim,
+                        &decoded,
+                        args.mode(),
+                        &mut tree_visits,
+                    )
+                } else {
+                    pcs.verify(&commitment, &point, claim, &decoded, args.mode())
+                }
                 .expect("completed Gust verification");
-            *t = start.elapsed();
-            assert_eq!(result.transcript, transcript);
-            assert_eq!(result.queries, queries);
-            if let Some(n) = hashes {
-                assert_eq!(n, result.hashes);
+                *t = start.elapsed();
+                if binary128 {
+                    assert_eq!(tree_visits, expected_visits);
+                }
+                assert_eq!(result.transcript, transcript);
+                assert_eq!(result.queries, queries);
+                if let Some(n) = hashes {
+                    assert_eq!(n, result.hashes);
+                }
+                hashes = Some(result.hashes);
             }
-            hashes = Some(result.hashes);
-        }
+            (median_verify(&mut times), hashes)
+        };
         // Hold the committed oracle through the end of the verified trial.
         std::hint::black_box(&data);
         emit(
             args,
             trial,
             Metrics {
-                process_setup: (trial == 0).then_some(setup),
+                process_setup: (trial == 0 || binary128).then_some(setup),
                 table_bytes: Some(table_bytes),
                 commit,
                 open,
-                verify: median_verify(&mut times),
-                proof_bytes: commitment_wire.len() + wire.len(),
+                verify: verify_time,
+                // Historical rows count the entire argument; BF128 splits the streams.
+                proof_bytes: wire.len() + if binary128 { 0 } else { commitment_wire.len() },
                 commitment_bytes: commitment_wire.len(),
                 query_unit: "columns-summed-across-trees",
-                tree_visits: pcs.profile().stages.iter().map(|s| s.queries).collect(),
+                tree_visits: if binary128 {
+                    tree_visits
+                } else {
+                    expected_visits
+                },
                 distinct_tree_rows: decoded.opened_rows(),
                 hashes,
                 queries,
                 pow_effective: 0,
                 pow_schedule: "0".into(),
-                parts: Some(parts),
+                parts: profile_open.then_some(parts),
                 setup_id: hex(&pcs.setup_id()),
                 native_chain_id: hex(&pcs.native_chain_id()),
                 top_commitment: hex(&commitment.root),
@@ -498,19 +791,19 @@ fn run_whir(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let setup = start.elapsed();
     // Both prover and verifier are warmed by trial zero and then reused.
     for trial in 0..args.warmup + args.trials {
-        let seed = args.seed.as_ref().unwrap();
-        let mut tape = fixture(seed, b"message", trial).finalize_xof();
+        let seed = &args.seed_bytes().unwrap();
+        let mut tape = fixture(seed, b"message", trial as u64).finalize_xof();
         let msg: Vec<_> = (0..1 << args.mu)
             .map(|_| Goldilocks::sample(&mut tape))
             .collect();
         let sample = bench.trial(
             msg,
-            &mut fixture(seed, b"point", trial).finalize_xof(),
+            &mut fixture(seed, b"point", trial as u64).finalize_xof(),
             args.reps,
         );
         emit(
             args,
-            trial,
+            trial as u64,
             Metrics {
                 process_setup: (trial == 0).then_some(setup),
                 table_bytes: None,
@@ -548,7 +841,7 @@ fn fixed_rate_pair<F: Sample, E: Sample + ExtensionField<F>>(
     ids: impl Fn(usize, &[u8; 32], Rate) -> SetupIds,
     setup: impl Fn(usize, &[u8; 32], Rate) -> Pcs<F, E>,
 ) -> serde_json::Value {
-    let seed = args.seed.unwrap_or([0; 32]);
+    let seed = args.seed_bytes().unwrap_or([0; 32]);
     let inflated = ids(args.mu, &seed, Rate::Inflated);
     let fixed = ids(args.mu, &seed, Rate::Fixed);
     let a = Profile::inflated(args.field.label(), args.mu);
@@ -610,10 +903,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("paired fixture receipts are for Gust, HyperFold and BaseFold".into());
     }
     let selected = args.profile_code();
-    if (matches!(args.backend, Backend::GustHfcRs) || matches!(args.field, Field::Binary64))
+    if args.paired_verify_json.is_some()
+        && (!matches!(selected, Some(ProfileCode::AddRs128)) || args.threads < 2)
+    {
+        return Err(
+            "--paired-verify-json requires the BF128 benchmark run with --threads >= 2".into(),
+        );
+    }
+    if (matches!(args.backend, Backend::GustHfcRs)
+        || matches!(args.field, Field::Binary64 | Field::Binary128))
         && selected.is_none()
     {
-        return Err("Gust[HFC-RS] uses Goldilocks and Gust[Add-RS] uses binary64; both support 24, 26, and 28 variables".into());
+        return Err("Gust[HFC-RS] uses Goldilocks and Gust[Add-RS] uses binary64 or binary128; both support 24, 26, and 28 variables".into());
+    }
+    if args.binary128() {
+        if args.variant != Strategy::Gust || args.verify_mode != Mode::Dedup {
+            return Err("BF128 uses the standard Gust prover and deduplicating verifier".into());
+        }
+        if args.seed.is_some_and(|seed| !seed.lowercase) {
+            return Err("BF128 case seed must be exactly 64 lowercase hex digits".into());
+        }
+        if args.run && (args.trials != 1 || args.warmup != 0) {
+            return Err("BF128 needs --trials 1 --warmup 0".into());
+        }
+        if !args.developer_smoke && args.trial_index.unwrap_or(0) > 3 {
+            return Err("BF128 benchmark trial index must be in 0..=3".into());
+        }
+        if args.run {
+            // Reconcile the exact receipt before emitting a row labeled 100-bit.
+            profile_preflight::preflight(&args, ProfileCode::AddRs128);
+        }
+    } else if args.developer_smoke || args.trial_index.is_some() || args.profile_open {
+        return Err("--developer-smoke, --trial-index and --profile-open are BF128-only".into());
     }
     if args.check_fixed_rate_commitment && !args.legacy {
         return Err("the paired fixed-rate probe requires --legacy".into());
@@ -662,7 +983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut check = match args.field {
             Field::Goldilocks => basefold::preflight::<Goldilocks, GoldExt2>(&args),
             Field::M127 => basefold::preflight::<Mersenne127, Mersenne127>(&args),
-            Field::P64 | Field::Binary64 => unreachable!(),
+            Field::P64 | Field::Binary64 | Field::Binary128 => unreachable!(),
         };
         check["source_sha"] = json!(SOURCE_SHA);
         check["release_build"] = json!(!cfg!(debug_assertions));
@@ -671,8 +992,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.preflight {
         if let Some((cfg, receipt)) = &hyperfold_config {
-            let mut output =
-                hyperfold::preflight(*cfg, receipt.as_ref(), &args.seed.unwrap_or([0; 32]));
+            let mut output = hyperfold::preflight(
+                *cfg,
+                receipt.as_ref(),
+                &args.seed_bytes().unwrap_or([0; 32]),
+            );
             output["source_sha"] = json!(SOURCE_SHA);
             output["release_build"] = json!(!cfg!(debug_assertions));
             println!("{output}");
@@ -726,7 +1050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Pcs::<Mersenne127, Mersenne127>::setup_ids,
                             Pcs::<Mersenne127, Mersenne127>::setup_with_rate,
                         ),
-                        Field::Binary64 => unreachable!(),
+                        Field::Binary64 | Field::Binary128 => unreachable!(),
                     };
                 }
             }
@@ -748,7 +1072,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
-    println!("{HEADER}");
+    if args.binary128() {
+        println!("{HEADER},{BF128_COLUMNS}");
+    } else {
+        println!("{HEADER}");
+    }
     match args.backend {
         Backend::Gust | Backend::GustHfcRs => match selected {
             Some(ProfileCode::GoldRs) => {
@@ -764,12 +1092,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &args,
                 Pcs::<BinaryField64, BinaryField128>::setup_profile_add_rs,
             ),
+            Some(ProfileCode::AddRs128) => run_gust(&args, Binary128AddRs::setup_profile_add_rs128),
             Some(ProfileCode::M127BaseFold) => unreachable!(),
             None => match args.field {
                 Field::Goldilocks => run_gust(&args, Pcs::<Goldilocks, GoldExt2>::setup_with_rate),
                 Field::P64 => run_gust(&args, Pcs::<Fp64, Fp64Quad>::setup_with_rate),
                 Field::M127 => run_gust(&args, Pcs::<Mersenne127, Mersenne127>::setup_with_rate),
-                Field::Binary64 => unreachable!(),
+                Field::Binary64 | Field::Binary128 => unreachable!(),
             },
         }?,
         Backend::P3Whir => run_whir(&args)?,
@@ -780,7 +1109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Backend::Basefold | Backend::GustBasefold => match args.field {
             Field::Goldilocks => basefold::run::<Goldilocks, GoldExt2>(&args)?,
             Field::M127 => basefold::run::<Mersenne127, Mersenne127>(&args)?,
-            Field::P64 | Field::Binary64 => unreachable!(),
+            Field::P64 | Field::Binary64 | Field::Binary128 => unreachable!(),
         },
     }
     Ok(())

@@ -3,10 +3,14 @@
 use std::{borrow::Cow, sync::Arc};
 
 use hyperfold_pcs::params::{BaseCodeKind, BaseFieldKind, HyperFoldConfig};
-use p3_binary_field::BinaryField64;
+use p3_binary_dft::{AdditiveNtt, PolyBasisNtt};
+use p3_binary_field::{BinaryField64, BinaryField128, poly_basis};
 use p3_dft::{Radix2DitParallel, TwoAdicSubgroupDft};
 use p3_field::{Algebra, BasedVectorSpace, Field, TwoAdicField};
-use p3_matrix::{Matrix, dense::RowMajorMatrix};
+use p3_matrix::{
+    Matrix,
+    dense::{RowMajorMatrix, RowMajorMatrixView},
+};
 use rayon::prelude::*;
 
 use crate::fields::{Goldilocks, Mersenne127, Sample};
@@ -72,6 +76,37 @@ impl Code<BinaryField64> {
             k,
             family: Arc::new(Family::AddRs(AddRs::new(k.ilog2() as usize + 1))),
         }
+    }
+
+    /// The unshifted initial half-rate encoding, borrowing the witness for later openings.
+    pub(crate) fn encode_add_rs_commit(
+        &self,
+        message: &[BinaryField128],
+        rows: usize,
+    ) -> RowMajorMatrix<BinaryField128> {
+        let Family::AddRs(code) = self.family.as_ref() else {
+            unreachable!("only installed by BF128 Add-RS setup");
+        };
+        assert!([2, 4, 8, 16, 32].contains(&rows));
+        assert_eq!(message.len(), self.k * rows);
+        if poly_basis::HAS_HARDWARE_CLMUL {
+            // The pinned NTT uses the same ordered Cantor basis in the compatible
+            // BF128 tower. Its normalized W_j are (x^2+x)^j under composition,
+            // so these are precisely Gust's LCH coefficients, not point values.
+            // One padding bit, unchanged row-major interleave, natural addresses.
+            // The NTT fuses the first padded group, uses polynomial coordinates
+            // inside cache tiles, and restores tower words before Merkle hashing.
+            return PolyBasisNtt.ntt_batch_borrowed(RowMajorMatrixView::new(message, rows), 1);
+        }
+        let values = match rows {
+            2 => code.encode_half_rate::<_, 2>(message),
+            4 => code.encode_half_rate::<_, 4>(message),
+            8 => code.encode_half_rate::<_, 8>(message),
+            16 => code.encode_half_rate::<_, 16>(message),
+            32 => code.encode_half_rate::<_, 32>(message),
+            _ => unreachable!("unsupported interleave width {rows}"),
+        };
+        RowMajorMatrix::new(values, rows)
     }
 }
 
@@ -289,7 +324,11 @@ impl<F: Field> Code<F> {
             }
             Family::AddRs(code) => {
                 let mut y = y;
-                code.transform::<E, 1, true, true>(&mut y);
+                if y.len() < 4096 {
+                    code.transform::<E, 1, false, true>(&mut y);
+                } else {
+                    code.transform::<E, 1, true, true>(&mut y);
+                }
                 y.truncate(self.k);
                 y
             }

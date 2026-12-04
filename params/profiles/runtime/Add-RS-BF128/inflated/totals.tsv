@@ -1,0 +1,4 @@
+field	mu	stages	commit_points	root_list	queries	query_target_bits	final_message	rbr_bits	online_sum_bits	setup_units_2m140	setup_bits	online_plus_setup_bits	two_open_plus_setup_bits
+binary128	24	4	1	120	310	101	256	101	101	6	137	101	100
+binary128	26	5	1	120	332	101	256	101	101	8	137	101	100
+binary128	28	5	1	120	451	108	256	104	101	8	137	101	100

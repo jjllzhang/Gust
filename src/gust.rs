@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use p3_field::{Algebra, ExtensionField, Field};
+use p3_field::{Algebra, BasedVectorSpace, ExtensionField, Field};
+use p3_matrix::dense::RowMajorMatrix;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -183,11 +184,14 @@ pub struct SetupIds {
     pub native_chain: Digest,
 }
 
-pub struct Pcs<F, E> {
+/// `F` supplies input symbols and parity coefficients, `E` challenges, and `C` native code coefficients.
+pub struct Pcs<F, E, C = F> {
     profile: Profile,
     ids: SetupIds,
-    codes: Vec<Code<F>>,
+    codes: Vec<Code<C>>,
+    encode_commit: fn(&Code<C>, &[F], usize) -> RowMajorMatrix<F>,
     parity: Vec<SparseParity<F>>,
+    fill_parity: fn(&SparseParity<F>, &mut RowMajorMatrix<E>),
     challenge: PhantomData<E>,
 }
 
@@ -275,6 +279,28 @@ impl Pcs<BinaryField64, BinaryField128> {
     }
 }
 
+/// BF128 symbols, challenges, and parity coefficients. Cantor twiddles still
+/// lie in the nested BF64 subfield and act on full-width BF128 symbols.
+pub type Binary128AddRs = Pcs<BinaryField128, BinaryField128, BinaryField64>;
+
+impl Binary128AddRs {
+    pub fn setup_profile_add_rs128(mu: usize, seed: &[u8; 32], rate: Rate) -> Self {
+        Self::setup_add_rs128(profiles::Code::AddRs128.profile(mu, rate), seed)
+    }
+
+    fn setup_add_rs128(profile: Profile, seed: &[u8; 32]) -> Self {
+        assert_eq!(profile.field, "binary128");
+        assert_eq!(profile.stages.last().unwrap().k, TERMINAL_K);
+        assert_eq!(profile.commit_points, 1);
+        let ids = Self::profile_code_ids(&profile, seed, profiles::Code::AddRs128);
+        let code = Code::add_rs(profile.stages[0].k);
+        let mut pcs = Self::from_code(profile, seed, ids, code);
+        pcs.encode_commit = Code::encode_add_rs_commit;
+        pcs.fill_parity = SparseParity::fill_bf128;
+        pcs
+    }
+}
+
 impl<F: BaseFoldField, E: Sample + ExtensionField<F>> Pcs<F, E> {
     pub fn setup_basefold(shared: &SharedSetup<F>) -> Self {
         Self::setup_basefold_profile(shared, Profile::basefold(F::PROFILE_FIELD, shared.mu()))
@@ -305,8 +331,13 @@ impl<F: BaseFoldField, E: Sample + ExtensionField<F>> Pcs<F, E> {
     }
 }
 
-impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
-    /// IDs for a specific runtime profile, without materializing encoder tables.
+impl<F, E, C> Pcs<F, E, C>
+where
+    C: Sample,
+    F: Sample + ExtensionField<C>,
+    E: Sample + ExtensionField<F> + ExtensionField<C>,
+{
+    /// IDs for the selected schedule, without materializing encoder tables.
     pub fn profile_ids(family: profiles::Code, mu: usize, seed: &[u8; 32], rate: Rate) -> SetupIds {
         Self::profile_code_ids(&family.profile(mu, rate), seed, family)
     }
@@ -315,13 +346,12 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
         use profiles::Code::*;
         let description = match family {
             GoldRs => RS,
-            AddRs => ADD_RS,
+            AddRs | AddRs128 => ADD_RS,
             GoldHfcRs => b"hfc-rs:raw-interleaved-column;pascal8;native-seeds;coeff-subgroup-rs",
             M127HfcQa => b"hfc-qa:raw-interleaved-column;pascal8;native-seeds;systematic-qa",
             M127BaseFold => panic!("use derive_basefold_ids for a shared BaseFold setup"),
         };
-        // Keep the original domain labels so setup IDs and transcript bytes
-        // stay unchanged when the profile module or on-disk path is renamed.
+        // Keep the original domain labels to preserve setup IDs and transcript bytes.
         let native_chain = family.native_hfc_geometry(profile.mu).map_or_else(
             || {
                 Self::table_seed(
@@ -363,7 +393,8 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
         pp.bytes(b"base-field", F::DOMAIN);
         pp.bytes(b"base-modulus-le", &F::order().to_bytes_le());
         pp.bytes(b"challenge-field-and-polynomial", E::DOMAIN);
-        pp.number(b"challenge-degree", E::DIMENSION);
+        let degree = <E as BasedVectorSpace<F>>::DIMENSION;
+        pp.number(b"challenge-degree", degree);
         pp.bytes(b"code-and-coordinate-order", code_description);
         pp.number(b"seed-dimension", seed_dimension);
         pp.number(b"rbr-target-bits", 100);
@@ -387,7 +418,7 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
         // Bind every column of every selected row, including d, T, L, and PoW.
         pp.bytes(b"profile-schema", profile.header.as_bytes());
         for (&row, stage) in profile.rows.iter().zip(&profile.stages) {
-            assert_eq!(stage.degree, E::DIMENSION);
+            assert_eq!(stage.degree, degree);
             pp.number(b"fold-bits", stage.bits());
             pp.bytes(b"profile-row", row.as_bytes());
         }
@@ -451,14 +482,14 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
         profile: Profile,
         public_seed: &[u8; 32],
         code_description: &[u8],
-        build_code: impl FnOnce(&Profile, &Digest) -> Code<F>,
+        build_code: impl FnOnce(&Profile, &Digest) -> Code<C>,
     ) -> Self {
         let ids = Self::derive_ids(&profile, public_seed, code_description);
         let code = build_code(&profile, &ids.native_chain);
         Self::from_code(profile, public_seed, ids, code)
     }
 
-    fn from_code(profile: Profile, public_seed: &[u8; 32], ids: SetupIds, code: Code<F>) -> Self {
+    fn from_code(profile: Profile, public_seed: &[u8; 32], ids: SetupIds, code: Code<C>) -> Self {
         let parity_seed = |index| Self::table_seed(public_seed, &ids.setup, b"stage-parity", index);
         let mut codes = vec![code];
         let parity = profile
@@ -477,7 +508,9 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
             profile,
             ids,
             codes,
+            encode_commit: Code::encode_rows_borrowed,
             parity,
+            fill_parity: SparseParity::fill_parity,
             challenge: PhantomData,
         }
     }
@@ -512,7 +545,7 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
     }
 
     pub fn commit(&self, message: Vec<F>) -> (Commitment<E>, ProverData<F, E>) {
-        let top = self.codes[0].encode_rows_borrowed(&message, self.profile.stages[0].rows());
+        let top = (self.encode_commit)(&self.codes[0], &message, self.profile.stages[0].rows());
         let (root, tree) = merkle::commit(top);
         let (_, points) = self.commit_prefix(root);
         let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
@@ -699,7 +732,7 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
             measure(
                 &mut timings,
                 |p| &mut p.parity,
-                || self.parity[j + 1].fill_parity(&mut matrix),
+                || (self.fill_parity)(&self.parity[j + 1], &mut matrix),
             );
             let (root_next, next) =
                 measure(&mut timings, |p| &mut p.merkle, || merkle::commit(matrix));
@@ -804,6 +837,32 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
         proof: &Proof<F, E>,
         mode: VerifyMode,
     ) -> Option<Verification<E>> {
+        self.verify_inner::<false>(cm, point, value, proof, mode, &mut [])
+    }
+
+    /// Verify and record actual (with-replacement) query draws in stage order.
+    pub fn verify_with_query_visits(
+        &self,
+        cm: &Commitment<E>,
+        point: &[E],
+        value: E,
+        proof: &Proof<F, E>,
+        mode: VerifyMode,
+        visits: &mut [usize],
+    ) -> Option<Verification<E>> {
+        assert_eq!(visits.len(), self.profile.stages.len());
+        self.verify_inner::<true>(cm, point, value, proof, mode, visits)
+    }
+
+    fn verify_inner<const RECORD_VISITS: bool>(
+        &self,
+        cm: &Commitment<E>,
+        point: &[E],
+        value: E,
+        proof: &Proof<F, E>,
+        mode: VerifyMode,
+        visits: &mut [usize],
+    ) -> Option<Verification<E>> {
         let last = self.codes.len() - 1;
         if proof.stages.len() != last + 1
             || point.len() != self.profile.mu
@@ -873,6 +932,9 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
                 let points = shift_points(&mut t, s, next);
                 let (addresses, beta) = shift_batch(&mut t, s, &msg.ood);
                 queries += addresses.len();
+                if RECORD_VISITS {
+                    visits[j] = addresses.len();
+                }
                 let indices = unique(&addresses);
                 let columns = msg
                     .opening
@@ -898,41 +960,51 @@ impl<F: Sample, E: Sample + ExtensionField<F>> Pcs<F, E> {
                 continue;
             };
             queries += addresses.len();
+            if RECORD_VISITS {
+                visits[j] = addresses.len();
+            }
             let indices = unique(&addresses);
             let observed = msg
                 .opening
                 .folded_parallel(&indices, &addresses, &row_weights)?;
             let terminal_word = self.codes[j].encode_terminal(&proof.g0);
-            if !addresses
-                .par_iter()
-                .zip(observed)
-                .with_min_len(8)
-                .all(|(&x, got)| {
-                    let want = self.parity[j]
-                        .column_terms(x)
-                        .map(|(r, p)| terminal_word[r] * p)
-                        .sum::<E>();
-                    got == want
-                })
-            {
+            if !addresses.iter().zip(observed).all(|(&x, got)| {
+                let want = self.parity[j]
+                    .column_terms(x)
+                    .map(|(r, p)| terminal_word[r] * p)
+                    .sum::<E>();
+                got == want
+            }) {
                 return None;
             }
             authentication.push((root, s.height, s.rows(), indices, &msg.opening));
         }
-        let counts = HashCounts::enabled();
-        if !authentication
-            .into_par_iter()
-            .all(|(root, height, width, indices, opening)| match opening {
-                Opening::Base(a) => a.verify(&counts, root, height, width, &indices),
-                Opening::Challenge(a) => a.verify(&counts, root, height, width, &indices),
-            })
-        {
-            return None;
-        }
+        // The pruned MMCS verifies one tree serially. Counting locally keeps
+        // otherwise independent trees from contending on a shared atomic.
+        let check =
+            |(root, height, width, indices, opening): (_, _, _, Vec<usize>, &Opening<F, E>)| {
+                let counts = HashCounts::enabled();
+                let valid = match opening {
+                    Opening::Base(a) => a.verify(&counts, root, height, width, &indices),
+                    Opening::Challenge(a) => a.verify(&counts, root, height, width, &indices),
+                };
+                valid.then(|| counts.total())
+            };
+        let hashes = if rayon::current_num_threads() == 1 {
+            authentication
+                .into_iter()
+                .map(check)
+                .sum::<Option<usize>>()?
+        } else {
+            authentication
+                .into_par_iter()
+                .map(check)
+                .try_reduce(|| 0, |a, b| Some(a + b))?
+        };
         Some(Verification {
             transcript: t.digest(),
             terminal_weights,
-            hashes: counts.total(),
+            hashes,
             queries,
         })
     }
@@ -1014,16 +1086,21 @@ impl<F: Sample, E: Sample + Algebra<F>> Opening<F, E> {
                     .copied()
                     .unwrap_or_else(|| dot(weights, row))
             };
-            Some(if PARALLEL {
-                indices
-                    .par_iter()
-                    .zip(&rows.rows)
-                    .with_min_len(16)
-                    .map(row_value)
-                    .collect()
-            } else {
-                indices.iter().zip(&rows.rows).map(row_value).collect()
-            })
+            Some(
+                if PARALLEL
+                    && indices.len() * weights.len() >= 8192
+                    && rayon::current_num_threads() > 1
+                {
+                    indices
+                        .par_iter()
+                        .zip(&rows.rows)
+                        .with_min_len(16)
+                        .map(row_value)
+                        .collect()
+                } else {
+                    indices.iter().zip(&rows.rows).map(row_value).collect()
+                },
+            )
         }
         let dedup = match self {
             Self::Base(rows) => fold::<_, _, PARALLEL>(rows, indices, weights, native)?,
@@ -1132,15 +1209,12 @@ impl<E: Field> EqTerm<E> {
     }
 }
 
-fn terminal_weight<F: Field, E: Field + Algebra<F>>(
+fn terminal_weight<F: Field, E: Field + Algebra<F> + BasedVectorSpace<F>>(
     code: &Code<F>,
     eq_terms: &[EqTerm<E>],
     native: &[(usize, E)],
     mode: VerifyMode,
 ) -> Vec<E> {
-    // Each coarse task streams its own terms into one terminal-size vector.
-    // Generate each column once rather than storing a dense matrix or regenerating
-    // columns separately for every coordinate chunk. Field sums are exact.
     let zero = || vec![E::ZERO; code.dimension()];
     let merge = |mut left: Vec<E>, right: Vec<E>| {
         for (l, r) in left.iter_mut().zip(right) {
@@ -1148,44 +1222,56 @@ fn terminal_weight<F: Field, E: Field + Algebra<F>>(
         }
         left
     };
-    let eq = eq_terms
-        .par_iter()
-        .with_min_len(4)
-        .fold(zero, |mut weight, term| {
-            let table = eq_table::<_, true>(&term.point[term.consumed..]);
-            debug_assert_eq!(table.len(), weight.len());
-            for (w, x) in weight.iter_mut().zip(table) {
-                *w += term.coeff * x;
+    let add_eq = |terms: &[EqTerm<E>]| {
+        let mut weight = zero();
+        let mut table = zero();
+        for term in terms {
+            table[0] = term.coeff;
+            let point = &term.point[term.consumed..];
+            debug_assert_eq!(table.len(), 1 << point.len());
+            for (bit, &a) in point.iter().enumerate() {
+                let n = 1 << bit;
+                let (low, high) = table[..2 * n].split_at_mut(n);
+                for (l, h) in low.iter_mut().zip(high) {
+                    *h = *l * a;
+                    *l -= *h;
+                }
             }
-            weight
-        })
-        .reduce(zero, merge);
-    let dedup;
-    let native = match mode {
-        VerifyMode::Naive => native,
+            for (w, &x) in weight.iter_mut().zip(&table) {
+                *w += x;
+            }
+        }
+        weight
+    };
+    // Scale during the recurrence and reuse one small table per task. The
+    // terminal block does not need a parallel dispatch for each equality term.
+    let eq = if eq_terms.len() > 16 && rayon::current_num_threads() > 1 {
+        eq_terms.par_chunks(16).map(add_eq).reduce(zero, merge)
+    } else {
+        add_eq(eq_terms)
+    };
+
+    let code_weights = match mode {
         VerifyMode::Dedup => {
+            // Accumulate with-replacement contributions in native address order.
+            // G^T buckets is the same weighted sum of generator columns as below.
             let mut buckets = vec![E::ZERO; code.length()];
             for &(address, coeff) in native {
                 buckets[address] += coeff;
             }
-            dedup = buckets
-                .into_iter()
-                .enumerate()
-                .filter(|(_, x)| !x.is_zero())
-                .collect::<Vec<_>>();
-            &dedup
+            code.transpose_encode(buckets)
         }
+        VerifyMode::Naive => native
+            .par_iter()
+            .with_min_len(16)
+            .fold(zero, |mut weight, &(address, coeff)| {
+                for (w, x) in weight.iter_mut().zip(code.column(address)) {
+                    *w += coeff * x;
+                }
+                weight
+            })
+            .reduce(zero, merge),
     };
-    let code_weights = native
-        .par_iter()
-        .with_min_len(16)
-        .fold(zero, |mut weight, &(address, coefficient)| {
-            for (w, x) in weight.iter_mut().zip(code.column(address)) {
-                *w += coefficient * x;
-            }
-            weight
-        })
-        .reduce(zero, merge);
     merge(eq, code_weights)
 }
 
@@ -1298,6 +1384,177 @@ mod tests {
         fn sizeof_symbol<T: Sample>(x: T) -> usize {
             x.into_bytes().into_iter().count()
         }
+    }
+
+    #[test]
+    fn add_rs128_two_open_wire_and_ownership() {
+        type E = BinaryField128;
+        // Two macro-stages, including real parity, at correctness-only size.
+        let rows = "test schema\nbinary128\t12\t0\t1024\t2048\t1\t0\t2048\t1025\t1025\t513\t1535\t4\t8\t2,2\t1\t1\t0\t4\t1\nbinary128\t12\t1\t256\t512\t16\t2\t8192\t257\t257\t100\t8092\t1\t7\t2,2\t0\t1\t0\t4\t0";
+        let profile = Profile::parse("binary128", 12, Rate::Inflated, 2, rows);
+        let seed = [62; 32];
+        let pcs = Binary128AddRs::setup_add_rs128(profile, &seed);
+        let mut scalar = Binary128AddRs::setup_add_rs128(
+            Profile::parse("binary128", 12, Rate::Inflated, 2, rows),
+            &seed,
+        );
+        scalar.fill_parity = SparseParity::fill_parity;
+        let s = &pcs.profile().stages[1];
+        assert_eq!(
+            pcs.parity[1].table_bytes(),
+            (s.height - s.n) * s.w * (4 + 16)
+        );
+        let parity_seed = Binary128AddRs::table_seed(&seed, &pcs.setup_id(), b"stage-parity", 1);
+        let mut tape = crate::fields::setup_tape(&parity_seed, b"parity", 1, s.n);
+        let mut support = Vec::new();
+        while support.len() < s.w {
+            let r = crate::fields::read_u64(&mut tape) as usize & (s.n - 1);
+            if !support.contains(&r) {
+                support.push(r);
+            }
+        }
+        for ((r, x), want) in pcs.parity[1].column_terms(s.n).zip(support) {
+            let mut raw = [0; 16];
+            tape.fill(&mut raw);
+            assert_eq!(r, want);
+            assert!(x.into_bytes().into_iter().eq(raw));
+            assert!(raw[8..].iter().any(|&b| b != 0));
+        }
+
+        let mut rng =
+            blake3::Hasher::new_derive_key("Gust BF128 Add-RS completeness").finalize_xof();
+        let input: Vec<E> = (0..1 << 12).map(|_| E::sample(&mut rng)).collect();
+        let message_ptr = input.as_ptr();
+        let points: Vec<Vec<E>> = (0..2)
+            .map(|_| (0..12).map(|_| E::sample(&mut rng)).collect())
+            .collect();
+        assert_ne!(points[0], points[1]);
+        let (cm, data) = pcs.commit(input);
+        assert_eq!(
+            data.message.as_ptr(),
+            message_ptr,
+            "Commit consumes, not clones, the witness"
+        );
+        let matrix = merkle::matrix(&data.tree);
+        let tree_ptr = matrix.values.as_ptr();
+        assert_ne!(tree_ptr, message_ptr);
+        assert_eq!(matrix.values.len(), 2 * data.message.len());
+        assert_eq!(size_of_val(matrix.values.as_slice()), 2 * (1 << 12) * 16);
+        let (_, commit_points) = pcs.commit_prefix(cm.root);
+        let naive_eval = |point: &[E]| dot(&eq_table::<_, false>(point), &data.message);
+        assert_eq!(cm.ood, [naive_eval(&commit_points[0])]);
+        let cm_wire = cm.to_bytes();
+        assert_eq!(cm_wire.len(), 48);
+        let cm = Commitment::from_bytes(&cm_wire, 1).unwrap();
+
+        let mut digests = Vec::new();
+        for point in &points {
+            let claim = naive_eval(point);
+            assert_eq!(pcs.evaluate(&data.message, point), claim);
+            let (proof, digest) = pcs.open(&data, point, claim, Variant::Gust);
+            let (reference, reference_digest) = scalar.open(&data, point, claim, Variant::Reencode);
+            assert_eq!(digest, reference_digest);
+            let wire = proof.to_bytes();
+            assert_eq!(reference.to_bytes(), wire);
+            let Opening::Base(first) = &proof.stages[0].opening else {
+                panic!("top opening")
+            };
+            // Read the actual proof prefix as untyped wire data up through first rows.
+            let (stages, rest) = postcard::take_from_bytes::<usize>(&wire).unwrap();
+            let (_, rest) = postcard::take_from_bytes::<Vec<beep::Message<E>>>(rest).unwrap();
+            let (_, rest) = postcard::take_from_bytes::<Option<Digest>>(rest).unwrap();
+            let (_, rest) = postcard::take_from_bytes::<Vec<[u8; 16]>>(rest).unwrap();
+            let (tag, rest) = postcard::take_from_bytes::<u32>(rest).unwrap();
+            let (raw, _) = postcard::take_from_bytes::<Vec<Vec<[u8; 16]>>>(rest).unwrap();
+            assert_eq!((stages, tag, raw.len()), (2, 0, first.rows.len()));
+            for (raw, row) in raw.iter().zip(&first.rows) {
+                assert_eq!(raw.len(), 4);
+                for (bytes, x) in raw.iter().zip(row) {
+                    assert!(x.into_bytes().into_iter().eq(bytes.iter().copied()));
+                }
+            }
+            assert!(raw.iter().flatten().any(|x| x[8..].iter().any(|&b| b != 0)));
+            assert_eq!(proof.terminal_message().len(), 256);
+            let terminal: Vec<_> = proof
+                .terminal_message()
+                .iter()
+                .flat_map(|x| x.into_bytes())
+                .collect();
+            assert_eq!(terminal.len(), 4096);
+            assert_eq!(&wire[wire.len() - 4098..wire.len() - 4096], &[0x80, 0x02]);
+            assert!(wire.ends_with(&terminal));
+
+            let proof = Proof::from_bytes(&wire).unwrap();
+            assert_eq!(proof.to_bytes(), wire);
+            let mut visits = [0; 2];
+            let checked = pcs
+                .verify_with_query_visits(&cm, point, claim, &proof, VerifyMode::Dedup, &mut visits)
+                .unwrap();
+            let naive = scalar
+                .verify(&cm, point, claim, &proof, VerifyMode::Naive)
+                .unwrap();
+            assert_eq!(checked.terminal_weights, naive.terminal_weights);
+            assert_eq!(
+                (checked.transcript, checked.queries, checked.hashes),
+                (naive.transcript, naive.queries, naive.hashes)
+            );
+            assert_eq!(
+                (checked.transcript, checked.queries, visits),
+                (digest, 15, [8, 7])
+            );
+            assert!(
+                proof
+                    .opened_rows()
+                    .into_iter()
+                    .zip(visits)
+                    .all(|(unique, draws)| unique > 0 && unique <= draws)
+            );
+            assert_eq!(merkle::matrix(&data.tree).values.as_ptr(), tree_ptr);
+            assert_eq!(data.message.as_ptr(), message_ptr);
+            digests.push(digest);
+        }
+        assert_ne!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn terminal_weight_matches_naive() {
+        type E = BinaryField128;
+        let mut tape = blake3::Hasher::new_derive_key("Gust terminal transpose").finalize_xof();
+        let code = Code::add_rs(256);
+        let eq_terms: Vec<_> = (0..34)
+            .map(|i| {
+                let mut point: Vec<_> = (0..8 + i % 3).map(|_| E::sample(&mut tape)).collect();
+                point[7 + i % 3] = if i % 2 == 0 { E::ZERO } else { E::ONE };
+                EqTerm {
+                    coeff: E::sample(&mut tape),
+                    point,
+                    consumed: i % 3,
+                }
+            })
+            .collect();
+        let native: Vec<_> = (0..1100).map(|i| (i % 512, E::sample(&mut tape))).collect();
+        let mut expected = vec![E::ZERO; 256];
+        for term in &eq_terms {
+            for (w, x) in expected
+                .iter_mut()
+                .zip(eq_table::<_, false>(&term.point[term.consumed..]))
+            {
+                *w += term.coeff * x;
+            }
+        }
+        for &(address, c) in &native {
+            for (w, x) in expected.iter_mut().zip(code.column(address)) {
+                *w += c * x;
+            }
+        }
+        assert_eq!(
+            terminal_weight(&code, &eq_terms, &native, VerifyMode::Dedup),
+            expected
+        );
+        assert_eq!(
+            terminal_weight(&code, &eq_terms, &native, VerifyMode::Naive),
+            expected
+        );
     }
 
     #[test]

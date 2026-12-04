@@ -2,6 +2,7 @@
 
 pub mod basefold;
 pub mod beep;
+pub mod benchmark_fixture;
 pub mod codes;
 pub mod fields;
 mod fp64;

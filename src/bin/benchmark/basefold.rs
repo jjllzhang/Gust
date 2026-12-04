@@ -117,7 +117,7 @@ where
     E: Sample + ExtensionField<F>,
 {
     let native = NativeRow::load::<F>(args.mu);
-    let shared = SharedSetup::<F>::new(args.mu, native.k0, &args.seed.unwrap_or([0; 32]));
+    let shared = SharedSetup::<F>::new(args.mu, native.k0, &args.seed_bytes().unwrap_or([0; 32]));
     let is_native = matches!(args.backend, Backend::Basefold);
     let mut result = json!({
         "status": "ready", "mu": args.mu, "security_bits": 100,
@@ -194,7 +194,7 @@ where
     F: BaseFoldField + PrimeField,
     E: Sample + ExtensionField<F>,
 {
-    let seed = args.seed.as_ref().unwrap();
+    let seed = &args.seed_bytes().unwrap();
     let row = NativeRow::load::<F>(args.mu);
     let mut receipts = args
         .fixture_receipts
@@ -243,7 +243,7 @@ where
         let (evaluations, point) = trial_fixture(
             seed,
             args.mu,
-            trial,
+            trial as u64,
             |tape| F::Native::from(F::sample(tape)),
             F::sample,
             receipts.as_mut(),
@@ -299,7 +299,7 @@ where
         std::hint::black_box(&artifacts);
         emit(
             args,
-            trial,
+            trial as u64,
             Metrics {
                 process_setup: (trial == 0).then_some(setup),
                 table_bytes: Some(bytes),

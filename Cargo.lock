@@ -644,6 +644,7 @@ dependencies = [
  "gust-m127",
  "hyperfold-pcs",
  "num-bigint 0.5.1",
+ "p3-binary-dft",
  "p3-binary-field",
  "p3-blake3",
  "p3-challenger",
@@ -929,6 +930,19 @@ dependencies = [
  "serde",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "p3-binary-dft"
+version = "0.8.0"
+source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
+dependencies = [
+ "p3-binary-field",
+ "p3-commit",
+ "p3-field",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "p3-util",
 ]
 
 [[package]]

@@ -52,6 +52,33 @@ impl<F: Field> AddRs<F> {
         x
     }
 
+    /// The first half-rate butterfly maps (a, 0) to (a, a). Initialize those
+    /// two cosets directly, so the retained input is never copied or zeroed
+    /// serially and no butterfly reads the padded zeros.
+    pub(super) fn encode_half_rate<E: Field + Algebra<F>, const W: usize>(
+        &self,
+        msg: &[E],
+    ) -> Vec<E> {
+        let len = msg.len();
+        let mut word = Vec::with_capacity(2 * len);
+        let (lo, hi) = word.spare_capacity_mut()[..2 * len].split_at_mut(len);
+        const GRAIN: usize = 4096;
+        lo.par_chunks_mut(GRAIN)
+            .zip(hi.par_chunks_mut(GRAIN))
+            .zip(msg.par_chunks(GRAIN))
+            .for_each(|((lo, hi), src)| {
+                for ((lo, hi), &src) in lo.iter_mut().zip(hi).zip(src) {
+                    lo.write(src);
+                    hi.write(src);
+                }
+            });
+        // SAFETY: The parallel traversal above initialized every slot in the
+        // exact 2*len prefix. E is Copy; unwinding before here leaves length zero.
+        unsafe { word.set_len(2 * len) };
+        self.transform_from::<E, W, true, false>(&mut word, 1);
+        word
+    }
+
     /// In-place forward or transpose butterfly with interleaved messages.
     /// Forward starts from zero-padded LCH coefficients; both use natural order.
     pub(super) fn transform<
@@ -63,8 +90,16 @@ impl<F: Field> AddRs<F> {
         &self,
         buf: &mut [E],
     ) {
+        self.transform_from::<E, W, P, ADJOINT>(buf, 0);
+    }
+
+    fn transform_from<E: Field + Algebra<F>, const W: usize, const P: bool, const ADJOINT: bool>(
+        &self,
+        buf: &mut [E],
+        skip_levels: usize,
+    ) {
         let bits = (buf.len() / W).ilog2() as usize;
-        for step in 0..bits {
+        for step in skip_levels..bits {
             let j = if ADJOINT { step } else { bits - 1 - step };
             let size = W << (j + 1);
             let stage = |(i, block): (usize, &mut [E])| {
@@ -159,11 +194,90 @@ mod tests {
 
     // Evaluate the subspace polynomials from their zero sets, independently
     // of the Cantor deletion and butterfly identities used in the encoder.
-    fn basis(v: usize, x: F) -> F {
+    fn basis<F: TowerLevel>(v: usize, x: F) -> F {
         (0..6)
             .filter(|&j| v >> j & 1 == 1)
             .map(|j| (0..1 << j).map(|i| x - point::<F>(i)).product::<F>())
             .product()
+    }
+
+    #[test]
+    fn add_rs128_operators_match_naive() {
+        let mut tape =
+            blake3::Hasher::new_derive_key("Gust BF128 Add-RS operator test").finalize_xof();
+        let (k, lanes) = (64, 4);
+        let code = Code::add_rs(k);
+        let message: Vec<_> = (0..k * lanes).map(|_| E::sample(&mut tape)).collect();
+        assert!(
+            message
+                .iter()
+                .any(|x| <E as p3_field::ExtensionField<F>>::as_base(x).is_none())
+        );
+        let word = code.encode_rows(message.clone(), lanes);
+        assert_eq!(
+            code.encode_add_rs_commit(&message, lanes).values,
+            word.values
+        );
+        // The accelerated BF128 domain embeds Gust's BF64 Cantor domain, including
+        // every direction needed by the largest benchmark first tree.
+        for bit in 0..25 {
+            assert_eq!(E::cantor_basis(bit), E::from(F::cantor_basis(bit)));
+        }
+        let y: Vec<_> = (0..2 * k).map(|_| E::sample(&mut tape)).collect();
+        let mut adjoint = vec![E::ZERO; k];
+        for (h, &y) in y.iter().enumerate() {
+            let x = point::<E>(h);
+            let column: Vec<_> = (0..k).map(|v| basis(v, x)).collect();
+            for u in 0..lanes {
+                let want: E = column
+                    .iter()
+                    .enumerate()
+                    .map(|(v, &c)| message[lanes * v + u] * c)
+                    .sum();
+                assert_eq!(word.values[lanes * h + u], want);
+            }
+            for (acc, c) in adjoint.iter_mut().zip(column) {
+                *acc += y * c;
+            }
+        }
+        assert_eq!(code.transpose_encode(y), adjoint);
+
+        let alpha: Vec<_> = (0..2).map(|_| E::sample(&mut tape)).collect();
+        let weights = crate::beep::eq_table::<_, false>(&alpha);
+        let fold = |row: &[E]| row.iter().zip(&weights).map(|(&x, &w)| x * w).sum::<E>();
+        let folded: Vec<_> = word.values.chunks_exact(lanes).map(fold).collect();
+        let child = code.child(2);
+        let child_coeffs = message.chunks_exact(lanes).map(fold).collect();
+        assert_eq!(
+            code.decompose(&folded, 2).values,
+            child.encode_rows(child_coeffs, lanes).values
+        );
+    }
+
+    #[test]
+    fn add_rs128_commit_interleaves_match_native() {
+        let mut tape = blake3::Hasher::new_derive_key("Gust Add-RS interleaves").finalize_xof();
+        // Cover every supported interleave and a one-row message (no remaining FFT stages).
+        for k in [1, 64] {
+            let code = Code::add_rs(k);
+            let native = AddRs::<F>::new(k.ilog2() as usize + 1);
+            for rows in [2, 4, 8, 16, 32] {
+                let message: Vec<_> = (0..k * rows).map(|_| E::sample(&mut tape)).collect();
+                let want = code.encode_rows(message.clone(), rows);
+                let got = code.encode_add_rs_commit(&message, rows);
+                assert_eq!(got.width, want.width);
+                assert_eq!(got.values, want.values);
+                let fallback = match rows {
+                    2 => native.encode_half_rate::<_, 2>(&message),
+                    4 => native.encode_half_rate::<_, 4>(&message),
+                    8 => native.encode_half_rate::<_, 8>(&message),
+                    16 => native.encode_half_rate::<_, 16>(&message),
+                    32 => native.encode_half_rate::<_, 32>(&message),
+                    _ => unreachable!(),
+                };
+                assert_eq!(fallback, want.values);
+            }
+        }
     }
 
     #[test]
