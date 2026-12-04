@@ -1,0 +1,15 @@
+[package]
+name = "basefold-pcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+non-prime = ["basefold-field/non-prime", "basefold-code/non-prime"]
+
+[dependencies]
+basefold-code.workspace = true
+basefold-field.workspace = true
+blake3.workspace = true
+rayon.workspace = true

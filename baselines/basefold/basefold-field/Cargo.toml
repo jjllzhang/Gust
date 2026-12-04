@@ -1,0 +1,26 @@
+[package]
+name = "basefold-field"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+asm = ["ark-ff/asm"]
+non-prime = ["dep:hekate-math"]
+hekate-table-math = ["non-prime", "hekate-math/table-math"]
+reference-gr-feanor = ["non-prime", "dep:feanor-math"]
+
+[dependencies]
+ark-serialize.workspace = true
+feanor-math = { version = "3.5.18", optional = true }
+gust-m127.workspace = true
+hekate-math = { workspace = true, optional = true }
+p3-field.workspace = true
+p3-goldilocks.workspace = true
+
+[dev-dependencies]
+ark-ff.workspace = true

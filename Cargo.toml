@@ -1,0 +1,69 @@
+[package]
+name = "gust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = [
+    "baselines/basefold/basefold-field",
+    "baselines/basefold/basefold-code",
+    "baselines/basefold/basefold-pcs",
+    "baselines/hyperfold",
+    "crates/gust-m127",
+]
+exclude = ["target"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+basefold-field = { path = "baselines/basefold/basefold-field" }
+basefold-code = { path = "baselines/basefold/basefold-code" }
+basefold-pcs = { path = "baselines/basefold/basefold-pcs" }
+ark-ff = "0.6"
+ark-serialize = "0.6"
+blake3 = "1.8"
+gust-m127 = { path = "crates/gust-m127" }
+hekate-math = "0.6.0"
+num-bigint = "0.5"
+p3-field = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-goldilocks = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+basefold-code.workspace = true
+basefold-field.workspace = true
+basefold-pcs.workspace = true
+hyperfold-pcs = { path = "baselines/hyperfold" }
+blake3 = "1"
+clap = { version = "4.6", features = ["derive"] }
+gust-m127.workspace = true
+num-bigint.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rayon = "1"
+serde.workspace = true
+serde_json = "1"
+p3-binary-field = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-commit = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-dft = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-field.workspace = true
+p3-goldilocks.workspace = true
+p3-matrix = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-merkle-tree = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-symmetric = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-blake3 = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-challenger = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-multilinear-util = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-sumcheck = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-util = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }
+p3-whir = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82", features = ["parallel"] }

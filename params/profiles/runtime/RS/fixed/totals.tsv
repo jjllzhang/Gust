@@ -1,0 +1,4 @@
+field	mu	stages	commit_points	root_list	queries	query_target_bits	final_message	rbr_bits	online_sum_bits	setup_units_2m140	setup_bits	online_plus_setup_bits	two_open_plus_setup_bits
+goldilocks	24	4	1	120	802	100	256	100	98	0	256	98	97
+goldilocks	26	5	1	120	1001	100	256	100	97	0	256	97	96
+goldilocks	28	5	1	120	1002	100	256	100	97	0	256	97	96

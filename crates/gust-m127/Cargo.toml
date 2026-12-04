@@ -1,0 +1,10 @@
+[package]
+name = "gust-m127"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+num-bigint.workspace = true
+p3-field.workspace = true
+serde.workspace = true
